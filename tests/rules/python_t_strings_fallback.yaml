@@ -1,0 +1,6 @@
+rules:
+  - id: template-in-fallback-tstring
+    languages: [python]
+    severity: WARNING
+    message: Template expression is matchable in the tree-sitter fallback
+    pattern: Template($X)
