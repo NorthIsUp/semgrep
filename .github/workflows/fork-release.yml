@@ -71,6 +71,9 @@ jobs:
             ~/.opam
             _opam
           key: fork-opam-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('opam-lockfiles/*.locked', '*.opam', 'dev/required.opam') }}
+      - name: Refresh Ubuntu package indexes
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
       - name: Set up compiler dependencies
         run: opam exec -- make setup
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
