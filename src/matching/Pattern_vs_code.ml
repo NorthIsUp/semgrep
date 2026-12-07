@@ -1599,11 +1599,23 @@ and m_container_operator a b =
       fail ()
 
 and m_container_ordered_elements a b =
-  m_list_with_dots m_expr
-    (function
-      | { e = G.Ellipsis _; _ } -> true
-      | _ -> false)
-    ~less_is_ok:false (* empty list can not match non-empty list *) a b
+  let is_dots = function
+    | { G.e = G.Ellipsis _; _ } -> true
+    | _ -> false
+  in
+  (* `[1, $...REST]`: bind the remaining elements, as for arguments. *)
+  let is_metavar_ellipsis = function
+    | { G.e = G.N (G.Id ((s, tok), _)); _ } when Mvar.is_metavar_ellipsis s ->
+        Some ((s, tok), fun xs -> MV.Args (List.map (fun e -> G.Arg e) xs))
+    | _ -> None
+  in
+  (* empty list can not match non-empty list *)
+  if List.exists (fun x -> is_metavar_ellipsis x <> None) a then
+    m_list_with_dots_and_metavar_ellipsis ~f:m_expr ~is_dots
+      ~is_metavar_ellipsis ~less_is_ok:false a b
+  else
+    (* keeps the fast path of m_list_with_dots for `[..., P, ...]` *)
+    m_list_with_dots m_expr is_dots ~less_is_ok:false a b
 
 (* Poor's man typechecker. Note that some of the typing work is also
  * done in Naming_AST.get_resolved_type() (or in deepSemgrep in
@@ -2984,7 +2996,14 @@ and m_for_header a b =
       fail ()
 
 and m_for_each (a1, at, a2) (b1, bt, b2) =
-  m_pattern a1 b1 >>= fun () ->
+  (match (a1, b1) with
+    (* JS/TS `using` / `await using` bindings sit on OtherPat inside ForEach. *)
+    | G.PatId ((str, _), _), B.OtherPat ((("using" | "await using"), _), _)
+      when Mvar.is_metavar_name str ->
+        with_lang (fun lang ->
+            if Lang.is_js lang then fail () else m_pattern a1 b1)
+    | _ -> m_pattern a1 b1)
+  >>= fun () ->
   m_tok at bt >>= fun () -> m_expr a2 b2
 
 and m_multi_for_each a b =
@@ -3130,8 +3149,15 @@ and m_pattern a b =
       | Some m_PatConstructor ->
           m_PatConstructor ~default ~m_pattern (a1, a2) (b1, b2)
       | None -> default ())
-  | G.PatTuple a1, B.PatTuple b1 -> m_bracket (m_list m_pattern) a1 b1
-  | G.PatList a1, B.PatList b1 -> m_bracket (m_list m_pattern) a1 b1
+  (* `(1, ..., 9)` and `[1, ..., 9]`: `...` stands for any number of
+     elements. *)
+  | G.PatTuple a1, B.PatTuple b1
+  | G.PatList a1, B.PatList b1 ->
+      m_bracket
+        (m_list_with_dots ~less_is_ok:false m_pattern (function
+          | G.PatEllipsis _ -> true
+          | _ -> false))
+        a1 b1
   | G.PatRecord a1, B.PatRecord b1 -> m_bracket (m_list m_field_pattern) a1 b1
   | G.PatKeyVal (a1, a2), B.PatKeyVal (b1, b2) ->
       m_pattern a1 b1 >>= fun () -> m_pattern a2 b2
@@ -3638,8 +3664,8 @@ and m_list__m_class_parent (xsa : G.class_parent list)
     (xsb : G.class_parent list) =
   with_lang (fun lang ->
       if
-        lang =*= Lang.Kotlin
-        (* in Kotlin the order in cextends does not matter *)
+        lang =*= Lang.Kotlin || lang =*= Lang.Scala
+        (* in Kotlin and Scala the order in cextends does not matter *)
       then m_list_in_any_order ~less_is_ok:true m_class_parent xsa xsb
       else
         (* we could generalize to other languages, but we currently get
@@ -3656,8 +3682,7 @@ and m_list__m_class_parent (xsa : G.class_parent list)
 
 and m_class_parent_basic (a1, a2) (b1, b2) =
   let* () = m_type_ a1 b1 in
-  (* less: m_option_none_can_match_some? *)
-  let* () = m_option m_arguments a2 b2 in
+  let* () = m_option_none_can_match_some m_arguments a2 b2 in
   return ()
 
 and m_class_parent a b =
@@ -3667,7 +3692,7 @@ and m_class_parent a b =
   fun () ->
   match (a, b) with
   (* less: this could be generalized, but let's go simple first *)
-  | (a1, None), ({ t = B.TyN (B.Id (id, { id_resolved; _ })); _ }, None) ->
+  | (a1, None), ({ t = B.TyN (B.Id (id, { id_resolved; _ })); _ }, _) ->
       let xs =
         match !id_resolved with
         | Some (B.ImportedEntity canonical, _sid) ->

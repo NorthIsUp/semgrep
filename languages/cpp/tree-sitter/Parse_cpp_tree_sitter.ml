@@ -42,6 +42,9 @@ module Log = Log_parser_cpp.Log
 let hook_preprocess_source : (path:Fpath.t -> string -> string) option Hook.t =
   Hook.create None
 
+let hook_repair_source : (path:Fpath.t -> string -> string list) option Hook.t =
+  Hook.create None
+
 (*****************************************************************************)
 (* Helpers *)
 (*****************************************************************************)
@@ -3167,9 +3170,7 @@ and map_declarator (env : env) (x : CST.declarator) : declarator =
       let v1 = map_ref_qualifier env v1 in
       let v2 = map_declarator env v2 in
       { v2 with dt = (fun x -> x |> v1 |> v2.dt) }
-  | `Qual_id x ->
-      let x = map_qualified_identifier env x in
-      { dn = DN x; dt = id }
+  | `Qual_id x -> map_qualified_declarator env x
   | `Temp_func x ->
       let x = map_template_function env x in
       { dn = DN x; dt = id }
@@ -4763,22 +4764,36 @@ and map_parenthesized_field_declarator (env : env)
   let qualifiers = map_ms_call_qualifier env v2 in
   { v3 with dt = (fun x -> (qualifiers, ParenType (v1, v3.dt x, v4))) }
 
-and map_pointer_declarator (env : env)
-    ((v1, v2, v3, v4, v5) : CST.pointer_declarator) : declarator =
-  let v1 =
-    match v1 with
-    | Some x -> [ map_ms_based_modifier env x ]
-    | None -> []
-  in
-  let v2 =
-    token env v2
-    (* "*" *)
-  in
+and map_pointer_declarator_gen :
+    'a.
+    ?scope:tok option * qualifier list ->
+    (env -> 'a -> declarator) ->
+    env ->
+    CST.ms_based_modifier option
+    * Tree_sitter_run.Token.t
+    * CST.ms_pointer_modifier list
+    * CST.type_qualifier list
+    * 'a ->
+    declarator =
+ fun ?scope map_inner env (v1, v2, v3, v4, v5) ->
+  let v1 = Option.to_list (Option.map (map_ms_based_modifier env) v1) in
+  let v2 = (* "*" *) token env v2 in
   let v3 = List.map (map_ms_pointer_modifier env) v3 in
   let v4 = List.map (map_type_qualifier env) v4 in
-  let f1 x = (v4, TPointer (v2, x, v1 @ v3)) in
-  let v5 = map_declarator env v5 in
+  let f1 x =
+    let tc =
+      match scope with
+      | None -> TPointer (v2, x, v1 @ v3)
+      | Some scope -> TPointerToMember (scope, v2, x, v1 @ v3)
+    in
+    (v4, tc)
+  in
+  let v5 = map_inner env v5 in
   { v5 with dt = (fun x -> x |> f1 |> v5.dt) }
+
+and map_pointer_declarator (env : env) (x : CST.pointer_declarator) : declarator
+    =
+  map_pointer_declarator_gen map_declarator env x
 
 and map_pointer_expression (env : env) ((v1, v2) : CST.pointer_expression) :
     expr =
@@ -4791,22 +4806,9 @@ and map_pointer_expression (env : env) ((v1, v2) : CST.pointer_expression) :
   let v2 = map_expression env v2 in
   Unary (v1, v2)
 
-and map_pointer_field_declarator (env : env)
-    ((v1, v2, v3, v4, v5) : CST.pointer_field_declarator) : declarator =
-  let v1 =
-    match v1 with
-    | Some x -> [ map_ms_based_modifier env x ]
-    | None -> []
-  in
-  let v2 =
-    token env v2
-    (* "*" *)
-  in
-  let v3 = List.map (map_ms_pointer_modifier env) v3 in
-  let v4 = List.map (map_type_qualifier env) v4 in
-  let f1 x = (v4, TPointer (v2, x, v1 @ v3)) in
-  let v5 = map_field_declarator env v5 in
-  { v5 with dt = (fun x -> x |> f1 |> v5.dt) }
+and map_pointer_field_declarator (env : env) (x : CST.pointer_field_declarator)
+    : declarator =
+  map_pointer_declarator_gen map_field_declarator env x
 
 and map_pointer_type_declarator (env : env)
     ((v1, v2, v3, v4, v5) : CST.pointer_type_declarator) : ident_or_op =
@@ -4930,37 +4932,43 @@ and map_qualified_field_identifier (env : env)
   in
   v1 v2
 
-(* This is the main workhorse dealing with the recursive nature of qualified
-   identifiers.
-*)
-and map_qualified_identifier (env : env) ((v1, v2) : CST.qualified_identifier) :
-    name =
-  let v1 = map_scope_resolution env v1 in
-  let v2 =
-    match v2 with
-    | `Depe_id x -> map_dependent_identifier env x
-    | `Qual_id x -> map_qualified_identifier env x
-    | `Temp_func x -> map_template_function env x
-    | `Opt_temp_id (v1, v2) ->
-        let _v1 =
-          match v1 with
-          | Some tok -> Some ((* "template" *) token env tok)
-          | None -> None
-        in
-        let v2 =
-          (* pattern \$?(\p{XID_Start}|_|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})(\p{XID_Continue}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})* *)
-          name_of_id (str env v2)
-        in
-        v2
-    | `Op_name x ->
-        let tk, opwrap = map_operator_name env x in
-        (None, [], IdOperator (tk, opwrap))
-    | `Dest_name x ->
-        let x = map_destructor_name env x in
-        (None, [], x)
-    | `Poin_type_decl x -> (None, [], map_pointer_type_declarator env x)
-  in
-  v1 v2
+(* In declarator position, `C::*d` is a pointer-to-member declarator rather
+   than an expression dereference. *)
+and split_qualified_identifier (env : env) (apply_prefix : name -> name)
+    ((v1, v2) : CST.qualified_identifier) =
+  let apply_scope n = apply_prefix (map_scope_resolution env v1 n) in
+  match v2 with
+  | `Depe_id x -> Right (apply_scope (map_dependent_identifier env x))
+  | `Qual_id x -> split_qualified_identifier env apply_scope x
+  | `Temp_func x -> Right (apply_scope (map_template_function env x))
+  | `Opt_temp_id (v1, v2) ->
+      let _v1 = Option.map (token env) v1 in
+      Right (apply_scope (name_of_id (str env v2)))
+  | `Op_name x ->
+      let tk, opwrap = map_operator_name env x in
+      Right (apply_scope (None, [], IdOperator (tk, opwrap)))
+  | `Dest_name x ->
+      let x = map_destructor_name env x in
+      Right (apply_scope (None, [], x))
+  | `Poin_type_decl x -> Left (apply_scope, x)
+
+and map_qualified_identifier (env : env) (x : CST.qualified_identifier) : name =
+  match split_qualified_identifier env Fun.id x with
+  | Right n -> n
+  | Left (apply_scope, ptr_decl) ->
+      apply_scope (None, [], map_pointer_type_declarator env ptr_decl)
+
+and map_pointer_type_declarator_to_decl ?scope (env : env)
+    (x : CST.pointer_type_declarator) : declarator =
+  map_pointer_declarator_gen ?scope map_type_declarator env x
+
+and map_qualified_declarator (env : env) (x : CST.qualified_identifier) :
+    declarator =
+  match split_qualified_identifier env Fun.id x with
+  | Right n -> { dn = DN n; dt = id }
+  | Left (apply_scope, ptr_decl) ->
+      let tcolcol, quals, _ = apply_scope (name_of_id ("", fake "")) in
+      map_pointer_type_declarator_to_decl ~scope:(tcolcol, quals) env ptr_decl
 
 and map_qualified_operator_cast_identifier (env : env)
     ((v1, v2) : CST.qualified_operator_cast_identifier) : name =
@@ -5578,21 +5586,7 @@ and map_type_declarator_choice env x =
       let v1 = map_type_declarator env v1 in
       let _v2_TODO = List.map (map_attribute_declaration env) v2 in
       v1
-  | `Poin_type_decl (v1, v2, v3, v4, v5) ->
-      let v1 =
-        match v1 with
-        | Some x -> [ map_ms_based_modifier env x ]
-        | None -> []
-      in
-      let v2 =
-        token env v2
-        (* "*" *)
-      in
-      let v3 = List.map (map_ms_pointer_modifier env) v3 in
-      let v4 = List.map (map_type_qualifier env) v4 in
-      let f1 x = (v4, TPointer (v2, x, v1 @ v3)) in
-      let v5 = map_type_declarator env v5 in
-      { v5 with dt = (fun x -> x |> f1 |> v5.dt) }
+  | `Poin_type_decl x -> map_pointer_type_declarator_to_decl env x
   | `Func_type_decl (v1, v2) ->
       let v1 = map_type_declarator env v1 in
       let v2 = map_parameter_list env v2 in
@@ -5930,6 +5924,77 @@ and map_variadic_parameter_declaration (env : env)
 (* Entry point *)
 (*****************************************************************************)
 
+let is_serious_error (err : Tree_sitter_run.Tree_sitter_error.t) =
+  match err.kind with
+  | Internal
+  | Error_node ->
+      true
+  | Missing_node -> false
+
+let serious_error_count (res : _ Tree_sitter_run.Parsing_result.t) =
+  List.fold_left
+    (fun acc err -> if is_serious_error err then acc + 1 else acc)
+    0 res.errors
+
+let is_clean_parse (res : _ Tree_sitter_run.Parsing_result.t) =
+  Option.is_some res.program && not (List.exists is_serious_error res.errors)
+
+let is_error_free (res : _ Tree_sitter_run.Parsing_result.t) =
+  Option.is_some res.program && res.errors = []
+
+let check_length_preserved ~hook_name ~expected_len ~rewritten =
+  if String.length rewritten <> expected_len then
+    failwith
+      (Printf.sprintf
+         "%s violated its length-preservation contract (in: %d bytes, out: %d \
+          bytes) — Tok.t positions would drift silently."
+         hook_name expected_len (String.length rewritten))
+
+let compare_parse_errors (a : _ Tree_sitter_run.Parsing_result.t)
+    (b : _ Tree_sitter_run.Parsing_result.t) =
+  let c = Int.compare a.stat.error_line_count b.stat.error_line_count in
+  if c <> 0 then c
+  else
+    let c = Int.compare (serious_error_count a) (serious_error_count b) in
+    if c <> 0 then c else Int.compare a.stat.error_count b.stat.error_count
+
+(** Prioritize fewer error lines so a candidate that collapses multiple small
+    errors into one large ERROR subtree cannot outrank a parse that retains
+    valid functions. Ties prefer fewer serious errors ([ResOk] over
+    [ResPartial]), then fewer total errors. *)
+let is_better_parse ~(baseline : _ Tree_sitter_run.Parsing_result.t)
+    ~(candidate : _ Tree_sitter_run.Parsing_result.t) =
+  match (baseline.program, candidate.program) with
+  | None, Some _ -> true
+  | _, None -> false
+  | Some _, Some _ -> compare_parse_errors candidate baseline < 0
+
+let parse_with_repair_hook ~path src =
+  let src_file = Fpath.to_string path in
+  let res = Tree_sitter_cpp.Parse.string ~src_file src in
+  match Hook.get hook_repair_source with
+  | None -> res
+  | Some _ when is_clean_parse res -> res
+  | Some repair ->
+      let expected_len = String.length src in
+      let rec try_candidates best = function
+        | [] -> best
+        | cand_src :: rest ->
+            check_length_preserved ~hook_name:"hook_repair_source" ~expected_len
+              ~rewritten:cand_src;
+            let best =
+              match Tree_sitter_cpp.Parse.string ~src_file cand_src with
+              | exception Tree_sitter_run.Tree_sitter_error.Error _ -> best
+              | cand ->
+                  if is_better_parse ~baseline:best ~candidate:cand then cand
+                  else best
+            in
+            (* Keep trying candidates if only Missing_node errors remain;
+             * a later candidate may eliminate them completely. *)
+            if is_error_free best then best else try_candidates best rest
+      in
+      try_candidates res (repair ~path src)
+
 let parse file =
   let source_of_file () =
     let raw = UFile.read_file file in
@@ -5944,19 +6009,12 @@ let parse file =
          * preserves byte offsets and newlines. Enforce the length invariant
          * so a broken hook fails loudly rather than silently drifting
          * Tok.t positions. *)
-        if String.length rewritten <> String.length raw then
-          failwith
-            (Printf.sprintf
-               "hook_preprocess_source violated its length-preservation \
-                contract (in: %d bytes, out: %d bytes) — Tok.t positions would \
-                drift silently."
-               (String.length raw) (String.length rewritten));
+        check_length_preserved ~hook_name:"hook_preprocess_source"
+          ~expected_len:(String.length raw) ~rewritten;
         rewritten
   in
   H.wrap_parser
-    (fun () ->
-      Tree_sitter_cpp.Parse.string ~src_file:(Fpath.to_string file)
-        (source_of_file ()))
+    (fun () -> parse_with_repair_hook ~path:file (source_of_file ()))
     (fun cst _extras ->
       let env = { H.file; conv = H.line_col_to_pos file; extra = () } in
       match map_program_or_expr env cst with

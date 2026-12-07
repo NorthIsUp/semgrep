@@ -244,12 +244,69 @@ let parsing_rules_tests () =
 (* Tests *)
 (*****************************************************************************)
 
+let rule_path_anchoring_tests () =
+  let candidates = [ "/test.py"; "/a/test.py"; "/x/a/test.py" ] in
+  let cases =
+    [
+      ("/test.py", [ "/test.py" ]);
+      ("test.py", candidates);
+      ("a/test.py", [ "/a/test.py" ]);
+      ("/a/test.py", [ "/a/test.py" ]);
+      ("**/a/test.py", [ "/a/test.py"; "/x/a/test.py" ]);
+      ("a/", [ "/a/test.py"; "/x/a/test.py" ]);
+    ]
+  in
+  Testo.categorize "Rule path anchoring"
+    (List.concat_map
+       (fun filter_kind ->
+         List.map
+           (fun (pattern, expected) ->
+             t (spf "%s %s" filter_kind pattern) (fun () ->
+                 let contents =
+                   spf
+                     "rules:\n\
+                      - id: path-anchoring\n\
+                     \  pattern: hello\n\
+                     \  languages: [python]\n\
+                     \  message: found\n\
+                     \  severity: ERROR\n\
+                     \  paths:\n\
+                     \    %s: ['%s']\n"
+                     filter_kind pattern
+                 in
+                 UTmp.with_temp_file ~suffix:".yaml" ~contents (fun file ->
+                     let rules = Parse_rule.parse file |> Result.get_ok in
+                     let rule =
+                       match rules with
+                       | [ rule ] -> rule
+                       | _ -> Alcotest.fail "expected exactly one rule"
+                     in
+                     let paths = Option.get rule.Rule.paths in
+                     let globs =
+                       if String.equal filter_kind "include" then paths.require
+                       else paths.exclude
+                     in
+                     let actual =
+                       List.filter
+                         (fun path ->
+                           List.exists
+                             (fun (glob : Rule.glob) ->
+                               Glob.Match.run glob.compiled_pattern path)
+                             globs)
+                         candidates
+                     in
+                     Alcotest.(check (list string))
+                       "matched paths" expected actual)))
+           cases)
+       [ "include"; "exclude" ])
+
 let make_tests langs_with_tolerance =
   List_.flatten
     [
       lang_parsing_tests langs_with_tolerance;
       parsing_error_tests ();
       parsing_rules_tests ();
+      rule_path_anchoring_tests ();
     ]
 
 let langs_with_error_tolerance =
@@ -306,4 +363,74 @@ let langs_with_error_tolerance =
     (Lang.Cpp, Todo);
   ]
 
-let tests () = make_tests langs_with_error_tolerance
+let typescript_interface_properties () =
+  let contents = "export interface Context { querystring: string; }" in
+  UTmp.with_temp_file ~suffix:".d.ts" ~contents (fun file ->
+      let parsed = Parse_target.just_parse_with_lang Lang.Ts file in
+      if parsed.errors <> [] || parsed.skipped_tokens <> [] then
+        failwith "interface regression did not parse completely";
+      let rec definitions statements =
+        List.concat_map
+          (fun (statement : AST_generic.stmt) ->
+            match statement.s with
+            | DefStmt definition -> [ definition ]
+            | Block (_, inner, _) -> definitions inner
+            | _ -> [])
+          statements
+      in
+      let properties =
+        definitions parsed.ast
+        |> List.concat_map (function
+          | _, AST_generic.ClassDef { cbody = _, fields, _; _ } -> fields
+          | _ -> [])
+      in
+      let retained =
+        List.exists
+          (function
+            | AST_generic.F
+                {
+                  s =
+                    DefStmt
+                      ( { name = EN (Id (("querystring", _), _)); _ },
+                        VarDef { vtype = Some _; _ } );
+                  _;
+                } ->
+                true
+            | _ -> false)
+          properties
+      in
+      if not retained then failwith "TypeScript interface property was dropped")
+
+let typescript_namespaces () =
+  let contents =
+    "declare namespace Outer.Inner { interface Context { querystring: string; \
+     } }"
+  in
+  UTmp.with_temp_file ~suffix:".d.ts" ~contents (fun file ->
+      let parsed = Parse_target.just_parse_with_lang Lang.Ts file in
+      if parsed.errors <> [] || parsed.skipped_tokens <> [] then
+        failwith "namespace regression did not parse completely";
+      let rec names statements =
+        List.concat_map
+          (fun (statement : AST_generic.stmt) ->
+            match statement.s with
+            | DefStmt
+                ( { name = EN (Id ((name, _), _)); _ },
+                  ModuleDef { mbody = ModuleStruct (_, body) } ) ->
+                name :: names body
+            | DefStmt ({ name = EN (Id ((name, _), _)); _ }, ClassDef _) ->
+                [ name ]
+            | Block (_, body, _) -> names body
+            | _ -> [])
+          statements
+      in
+      if names parsed.ast <> [ "Outer"; "Inner"; "Context" ] then
+        failwith "namespace declaration scopes were dropped or flattened")
+
+let tests () =
+  make_tests langs_with_error_tolerance
+  @ [
+      t "TypeScript interface properties retain their annotations"
+        typescript_interface_properties;
+      t "TypeScript namespaces retain declaration scopes" typescript_namespaces;
+    ]

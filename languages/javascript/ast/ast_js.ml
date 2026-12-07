@@ -429,6 +429,7 @@ and definition_kind =
   | FuncDef of function_definition
   | VarDef of variable_definition
   | ClassDef of class_definition
+  | ModuleDef of stmt list
   | DefTodo of a_todo_category * any list
 
 and variable_definition = {
@@ -439,7 +440,8 @@ and variable_definition = {
   v_type : type_ option;
 }
 
-and var_kind = Var | Let | Const
+(* Resource declarations keep their disposal mode distinct from const/let. *)
+and var_kind = Var | Let | Const | Using | AwaitUsing
 and var = entity * variable_definition
 
 and function_definition = {
@@ -506,6 +508,7 @@ and property =
    * expr, which forces us to add this construct.
    *)
   | FieldPatDefault of a_pattern * tok * expr
+  | FieldStaticBlock of tok * stmt
   | FieldTodo of a_todo_category * stmt
   (* sgrep-ext: used for {fld1: 1, ... } which is distinct from spreading *)
   | FieldEllipsis of tok

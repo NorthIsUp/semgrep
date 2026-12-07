@@ -809,12 +809,19 @@ let iter_targets_and_get_matches_and_exn_to_errors (config : Core_scan_config.t)
     | Parallelism_config.Eio_executor conf ->
         let num_jobs = Core_scan_config.finalize_num_jobs config.num_jobs in
         warn_if_insufficent_cpus num_jobs;
-        Concurrent_map_targets.map_targets ~conf ~num_jobs process_target
-          targets
+        (* Scanning a target is cheap for most targets, but a few take a long
+           time. Batching saves the cost of handing each target to a worker
+           domain, and the small chunks keep a slow target from holding back
+           many others. *)
+        Concurrent_map_targets.map_targets ~element_cost:`Cheap_variable ~conf
+          ~num_jobs process_target targets
         |> List.map exception_handler
     | Parallelism_config.Process ->
         parmap_map ~num_jobs:config.num_jobs process_target targets
   in
+  (* Checkpoint for the time limit metrics, see [Process_limit_metrics]. This is
+     done once per scan, not once per target, to avoid flooding the exporter. *)
+  Process_limit_metrics.emit_totals ();
 
   let matches, opt_paths = List_.split xs in
   let scanned =
@@ -996,7 +1003,9 @@ let scan_exn (config : Core_scan_config.t)
             Some (conf, Core_scan_config.finalize_num_jobs config.num_jobs)
         | Parallelism_config.Process -> None
       in
-      Match_env.make_prefilter ~rules:valid_rules ?par ()
+      Match_env.make_prefilter ~rules:valid_rules
+        ~interfile_rule:(fun _ -> false)
+        ?par ()
     else Match_env.NoPrefiltering
   in
   let file_results, (scanned_targets : Target.t list) =

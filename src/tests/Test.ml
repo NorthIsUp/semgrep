@@ -135,6 +135,7 @@ let tests =
         Unit_gitignore.tests;
         Unit_include_filter.tests;
         Unit_disk_cache.tests;
+        Unit_core_error.tests;
         Unit_parsing.tests ();
         Unit_parsing_python.tests;
         Unit_parsing_scala.tests;
@@ -146,6 +147,7 @@ let tests =
         Unit_cgroup_limits.tests;
         Unit_memory_limit.tests ();
         Unit_time_limit.tests;
+        Unit_process_limit_metrics.tests;
         Unit_tok.tests;
         Unit_parsing_error.tests;
         Unit_parsed_float.tests;
